@@ -1,0 +1,26 @@
+# Compiled binaries & build outputs
+*.exe
+*.pdb
+*.dll
+bin/
+obj/
+.vs/
+
+# Local probe outputs (contains machine-specific info)
+probe_result.txt
+
+# Third-party reference scripts & incomplete downloads
+lenovo-battery.ps1
+lenovo-battery-tray.ps1
+*.crdownload
+
+# Obsolete PowerShell/VBS prototypes (superseded by standalone yoga-lite.cs)
+yoga-lite.ps1
+yoga-lite.vbs
+launcher.cs
+
+# OS / Editor files
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
