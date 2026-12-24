@@ -102,6 +102,45 @@ public static class EnergyDrvProbe {
             CloseHandle(h);
         }
     }
+    public static string ProbeIoctlReadOnly(uint ioctlCode, uint inputVal, bool requestWriteAccess) {
+        uint access = requestWriteAccess ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+        IntPtr h = CreateFile(@"\\.\EnergyDrv", access, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+        if (h == INVALID_HANDLE_VALUE) {
+            int err = Marshal.GetLastWin32Error();
+            return "CreateFile(write=" + requestWriteAccess + ") FAILED, Win32Error=" + err;
+        }
+        try {
+            uint inBuf = inputVal;
+            uint outBuf = 0;
+            uint bytesRet = 0;
+            bool ok = DeviceIoControl(h, ioctlCode, ref inBuf, 4, out outBuf, 4, out bytesRet, IntPtr.Zero);
+            if (!ok) {
+                int err = Marshal.GetLastWin32Error();
+                return String.Format("CreateFile(write={0}) OK | IOCTL=0x{1:X8} In=0x{2:X2} FAILED, Win32Error={3}",
+                    requestWriteAccess, ioctlCode, inputVal, err);
+            }
+            var setBits = new List<int>();
+            for (int i = 0; i < 32; i++) {
+                if (((outBuf >> i) & 1u) != 0) setBits.Add(i);
+            }
+            string extra = "";
+            if (ioctlCode == 0x83102144u && inputVal == 0x01u) {
+                extra = String.Format(" | Supported(bit0)={0} AutoSupported(bit2)={1}",
+                    (outBuf & 0x01u) != 0, (outBuf & 0x04u) != 0);
+            } else if (ioctlCode == 0x83102144u && inputVal == 0x32u) {
+                string mode = "Unavailable";
+                if ((outBuf & 0x01u) != 0) {
+                    uint lvl = (outBuf >> 1) & 0x03u;
+                    mode = (lvl == 0) ? "Off" : (lvl == 1) ? "Low" : (lvl == 2) ? "High" : "Auto";
+                }
+                extra = " | Decoded=" + mode;
+            }
+            return String.Format("CreateFile(write={0}) OK | IOCTL=0x{1:X8} In=0x{2:X2} | BytesRet={3} | Raw=0x{4:X8} | SetBits=[{5}]{6}",
+                requestWriteAccess, ioctlCode, inputVal, bytesRet, outBuf, string.Join(",", setBits), extra);
+        } finally {
+            CloseHandle(h);
+        }
+    }
 }
 "@
 if (-not ('EnergyDrvProbe' -as [type])) {
@@ -114,6 +153,14 @@ $bat = Get-CimInstance Win32_Battery
 if ($bat) {
     Log ("Win32_Battery: Charge=" + $bat.EstimatedChargeRemaining + "% | BatteryStatus=" + $bat.BatteryStatus)
 }
+
+Log ""
+Log "=== 3B. ENERGYDRV KEYBOARD BACKLIGHT READ-ONLY PROBE (0x83102144: 0x01 cap, 0x32 status) ==="
+$blIoctl = [Convert]::ToUInt32('83102144', 16)
+Log ("Backlight Cap(0x01) RO    : " + [EnergyDrvProbe]::ProbeIoctlReadOnly($blIoctl, [uint32]0x01, $false))
+Log ("Backlight Cap(0x01) RW    : " + [EnergyDrvProbe]::ProbeIoctlReadOnly($blIoctl, [uint32]0x01, $true))
+Log ("Backlight Status(0x32) RO : " + [EnergyDrvProbe]::ProbeIoctlReadOnly($blIoctl, [uint32]0x32, $false))
+Log ("Backlight Status(0x32) RW : " + [EnergyDrvProbe]::ProbeIoctlReadOnly($blIoctl, [uint32]0x32, $true))
 
 Log ""
 Log "=== 4. WMI CLASSES IN root\WMI ==="

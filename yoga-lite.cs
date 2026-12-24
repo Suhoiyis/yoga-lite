@@ -77,6 +77,15 @@ namespace YogaLite {
         Unknown
     }
 
+    enum BacklightMode {
+        Unavailable,
+        Off,
+        Low,
+        High,
+        Auto,
+        Unknown
+    }
+
     class ChargeState {
         public bool Available;
         public ChargeMode Mode;
@@ -96,6 +105,15 @@ namespace YogaLite {
         public string Error;
     }
 
+    class BacklightState {
+        public bool Available;
+        public BacklightMode Mode;
+        public bool AutoSupported;
+        public uint CapRaw;
+        public uint Raw;
+        public string Error;
+    }
+
     class ActionResult {
         public bool Ok;
         public string Message;
@@ -103,6 +121,13 @@ namespace YogaLite {
 
     static class Hardware {
         const uint IOCTL_CHARGE_MODE = 0x831020F8u;
+        const uint IOCTL_BACKLIGHT = 0x83102144u;
+        const uint BL_CMD_CAP = 0x01u;
+        const uint BL_CMD_STATUS = 0x32u;
+        const uint BL_CMD_OFF = 0x00033u;
+        const uint BL_CMD_LOW = 0x10033u;
+        const uint BL_CMD_HIGH = 0x20033u;
+        const uint BL_CMD_AUTO = 0x30033u;
         const string VantageRegSubKey = @"Software\Lenovo\VantageService\AddinData\IdeaNotebookAddin";
         const string PowerRegSubKey = @"SYSTEM\CurrentControlSet\Services\LITSSVC\LNBITS\IC\MMC";
 
@@ -295,10 +320,103 @@ namespace YogaLite {
             }
         }
 
+        public static BacklightState GetBacklightState() {
+            try {
+                uint capRaw = Native.SendEnergyIoctl(IOCTL_BACKLIGHT, BL_CMD_CAP, false);
+                if ((capRaw & 0x01u) == 0) {
+                    return new BacklightState {
+                        Available = false,
+                        Mode = BacklightMode.Unavailable,
+                        CapRaw = capRaw,
+                        Error = "当前硬件不支持键盘背光接口"
+                    };
+                }
+                uint raw = Native.SendEnergyIoctl(IOCTL_BACKLIGHT, BL_CMD_STATUS, false);
+                if ((raw & 0x01u) == 0) {
+                    return new BacklightState {
+                        Available = false,
+                        Mode = BacklightMode.Unavailable,
+                        CapRaw = capRaw,
+                        Raw = raw,
+                        Error = "键盘背光状态不可用"
+                    };
+                }
+                uint lvl = (raw >> 1) & 0x03u;
+                BacklightMode mode;
+                switch (lvl) {
+                    case 0: mode = BacklightMode.Off; break;
+                    case 1: mode = BacklightMode.Low; break;
+                    case 2: mode = BacklightMode.High; break;
+                    case 3: mode = BacklightMode.Auto; break;
+                    default: mode = BacklightMode.Unknown; break;
+                }
+                return new BacklightState {
+                    Available = true,
+                    Mode = mode,
+                    AutoSupported = (capRaw & 0x04u) != 0,
+                    CapRaw = capRaw,
+                    Raw = raw
+                };
+            } catch (Exception ex) {
+                return new BacklightState {
+                    Available = false,
+                    Mode = BacklightMode.Unavailable,
+                    Error = FormatExceptionMessage(ex)
+                };
+            }
+        }
+
+        public static ActionResult SetBacklightMode(BacklightMode target) {
+            if (target != BacklightMode.Off && target != BacklightMode.Low && target != BacklightMode.High && target != BacklightMode.Auto) {
+                return new ActionResult { Ok = false, Message = "无效的目标键盘背光模式" };
+            }
+            var st = GetBacklightState();
+            if (!st.Available) return new ActionResult { Ok = false, Message = st.Error ?? "键盘背光接口不可用" };
+            if (target == BacklightMode.Auto && !st.AutoSupported) {
+                return new ActionResult { Ok = false, Message = "当前硬件不支持键盘背光自动模式" };
+            }
+            if (st.Mode == target) {
+                return new ActionResult { Ok = true, Message = "当前已是键盘背光" + BacklightDisplayName(target) + "（已回读确认）" };
+            }
+
+            uint cmd;
+            if (target == BacklightMode.Off) cmd = BL_CMD_OFF;
+            else if (target == BacklightMode.Low) cmd = BL_CMD_LOW;
+            else if (target == BacklightMode.High) cmd = BL_CMD_HIGH;
+            else cmd = BL_CMD_AUTO;
+
+            try {
+                Native.SendEnergyIoctl(IOCTL_BACKLIGHT, cmd, true);
+                for (int i = 0; i < 12; i++) {
+                    Thread.Sleep(50);
+                    var check = GetBacklightState();
+                    if (check.Available && check.Mode == target) {
+                        return new ActionResult { Ok = true, Message = "已切换键盘背光至" + BacklightDisplayName(target) + "（回读验证生效）" };
+                    }
+                }
+                var after = GetBacklightState();
+                if (!after.Available && !string.IsNullOrEmpty(after.Error)) {
+                    return new ActionResult { Ok = false, Message = "指令已发送，但回读失败：" + after.Error };
+                }
+                return new ActionResult { Ok = false, Message = "指令已发送，但固件回读仍为" + BacklightDisplayName(after.Mode) };
+            } catch (Exception ex) {
+                return new ActionResult { Ok = false, Message = "切换失败：" + FormatExceptionMessage(ex) };
+            }
+        }
+
         public static string ChargeDisplayName(ChargeMode mode) {
             if (mode == ChargeMode.Normal) return "普通模式";
             if (mode == ChargeMode.Conservation) return "养护模式";
             if (mode == ChargeMode.RapidCharge) return "快充模式";
+            return "不可用";
+        }
+
+        public static string BacklightDisplayName(BacklightMode mode) {
+            if (mode == BacklightMode.Off) return "关闭";
+            if (mode == BacklightMode.Low) return "低亮";
+            if (mode == BacklightMode.High) return "高亮";
+            if (mode == BacklightMode.Auto) return "自动";
+            if (mode == BacklightMode.Unknown) return "未知";
             return "不可用";
         }
 
@@ -354,10 +472,11 @@ namespace YogaLite {
         readonly Color cBg, cCard, cBorder, cText, cMuted, cBtnBg, cBtnBorder, cAccent, cAccentFg, cGreen, cAmber, cRed;
         readonly Font fontTitle, fontVal, fontBtn, fontBtnAct, fontSmall;
 
-        readonly Label lblChargeVal, lblBatSub, lblPowerVal, lblPowerSub, lblStatus;
+        readonly Label lblChargeVal, lblBatSub, lblPowerVal, lblPowerSub, lblBacklightVal, lblBacklightSub, lblStatus;
         readonly ToolTip statusTip;
         readonly Button btnChargeNormal, btnChargeCons, btnChargeRapid;
         readonly Button btnPowerCool, btnPowerAuto, btnPowerPerf;
+        readonly Button btnBlOff, btnBlLow, btnBlHigh, btnBlAuto;
         readonly Button btnRefresh;
 
         int Sc(int px) { return (int)Math.Round(px * scale); }
@@ -415,7 +534,7 @@ namespace YogaLite {
             fontSmall  = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
 
             Text = "yoga-lite";
-            ClientSize = new Size(Sc(420), Sc(336));
+            ClientSize = new Size(Sc(478), Sc(412));
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -428,46 +547,62 @@ namespace YogaLite {
                 }
             };
 
-            // 顶部状态卡片
+            // 顶部状态卡片（3 列）
             var card = new Panel {
                 Location = new Point(Sc(16), Sc(14)),
-                Size = new Size(Sc(388), Sc(84)),
+                Size = new Size(Sc(446), Sc(84)),
                 BackColor = cCard
             };
             card.Paint += (s, e) => {
                 using (var pen = new Pen(cBorder, 1f)) {
                     e.Graphics.DrawRectangle(pen, 0, 0, card.Width - 1, card.Height - 1);
-                    e.Graphics.DrawLine(pen, card.Width / 2, Sc(14), card.Width / 2, card.Height - Sc(14));
+                    e.Graphics.DrawLine(pen, card.Width / 3, Sc(14), card.Width / 3, card.Height - Sc(14));
+                    e.Graphics.DrawLine(pen, (card.Width * 2) / 3, Sc(14), (card.Width * 2) / 3, card.Height - Sc(14));
                 }
             };
             Controls.Add(card);
 
-            card.Controls.Add(new Label { Text = "当前充电模式", Font = fontSmall, ForeColor = cMuted, Location = new Point(Sc(16), Sc(12)), Size = new Size(Sc(164), Sc(18)) });
-            lblChargeVal = new Label { Text = "读取中...", Font = fontVal, ForeColor = cText, Location = new Point(Sc(16), Sc(32)), Size = new Size(Sc(164), Sc(26)) };
+            card.Controls.Add(new Label { Text = "充电模式", Font = fontSmall, ForeColor = cMuted, Location = new Point(Sc(12), Sc(12)), Size = new Size(Sc(130), Sc(18)) });
+            lblChargeVal = new Label { Text = "读取中...", Font = fontVal, ForeColor = cText, Location = new Point(Sc(12), Sc(32)), Size = new Size(Sc(130), Sc(26)) };
             card.Controls.Add(lblChargeVal);
-            lblBatSub = new Label { Text = "", Font = fontSmall, ForeColor = cMuted, Location = new Point(Sc(16), Sc(60)), Size = new Size(Sc(168), Sc(18)) };
+            lblBatSub = new Label { Text = "", Font = fontSmall, ForeColor = cMuted, Location = new Point(Sc(12), Sc(60)), Size = new Size(Sc(130), Sc(18)) };
             card.Controls.Add(lblBatSub);
 
-            card.Controls.Add(new Label { Text = "当前性能模式 (Fn+Q)", Font = fontSmall, ForeColor = cMuted, Location = new Point(Sc(210), Sc(12)), Size = new Size(Sc(164), Sc(18)) });
-            lblPowerVal = new Label { Text = "读取中...", Font = fontVal, ForeColor = cText, Location = new Point(Sc(210), Sc(32)), Size = new Size(Sc(164), Sc(26)) };
+            card.Controls.Add(new Label { Text = "性能模式 (Fn+Q)", Font = fontSmall, ForeColor = cMuted, Location = new Point(Sc(160), Sc(12)), Size = new Size(Sc(130), Sc(18)) });
+            lblPowerVal = new Label { Text = "读取中...", Font = fontVal, ForeColor = cText, Location = new Point(Sc(160), Sc(32)), Size = new Size(Sc(130), Sc(26)) };
             card.Controls.Add(lblPowerVal);
-            lblPowerSub = new Label { Text = "LITSSVC 实时状态", Font = fontSmall, ForeColor = cMuted, Location = new Point(Sc(210), Sc(60)), Size = new Size(Sc(164), Sc(18)) };
+            lblPowerSub = new Label { Text = "LITSSVC 实时状态", Font = fontSmall, ForeColor = cMuted, Location = new Point(Sc(160), Sc(60)), Size = new Size(Sc(130), Sc(18)) };
             card.Controls.Add(lblPowerSub);
 
+            card.Controls.Add(new Label { Text = "键盘背光 (Fn+空格)", Font = fontSmall, ForeColor = cMuted, Location = new Point(Sc(308), Sc(12)), Size = new Size(Sc(130), Sc(18)) });
+            lblBacklightVal = new Label { Text = "读取中...", Font = fontVal, ForeColor = cText, Location = new Point(Sc(308), Sc(32)), Size = new Size(Sc(130), Sc(26)) };
+            card.Controls.Add(lblBacklightVal);
+            lblBacklightSub = new Label { Text = "EnergyDrv 实时状态", Font = fontSmall, ForeColor = cMuted, Location = new Point(Sc(308), Sc(60)), Size = new Size(Sc(130), Sc(18)) };
+            card.Controls.Add(lblBacklightSub);
+
             // 区块 1：电池充电模式
-            Controls.Add(new Label { Text = "电池充电模式", Font = fontTitle, ForeColor = cText, Location = new Point(Sc(18), Sc(112)), Size = new Size(Sc(200), Sc(22)) });
-            int btnW = Sc(122), btnH = Sc(40), gap = Sc(11);
-            btnChargeNormal = MakeButton("普通模式", Sc(16), Sc(138), btnW, btnH);
-            btnChargeCons   = MakeButton("养护模式", Sc(16) + btnW + gap, Sc(138), btnW, btnH);
-            btnChargeRapid  = MakeButton("快充模式", Sc(16) + (btnW + gap) * 2, Sc(138), btnW, btnH);
+            Controls.Add(new Label { Text = "电池充电模式", Font = fontTitle, ForeColor = cText, Location = new Point(Sc(18), Sc(112)), Size = new Size(Sc(220), Sc(22)) });
+            int btnW3 = Sc(142), btnH = Sc(40), gap = Sc(10);
+            btnChargeNormal = MakeButton("普通模式", Sc(16), Sc(138), btnW3, btnH);
+            btnChargeCons   = MakeButton("养护模式", Sc(16) + btnW3 + gap, Sc(138), btnW3, btnH);
+            btnChargeRapid  = MakeButton("快充模式", Sc(16) + (btnW3 + gap) * 2, Sc(138), btnW3, btnH);
             Controls.AddRange(new Control[] { btnChargeNormal, btnChargeCons, btnChargeRapid });
 
             // 区块 2：性能模式 (Fn+Q)
-            Controls.Add(new Label { Text = "性能模式 (Fn+Q)", Font = fontTitle, ForeColor = cText, Location = new Point(Sc(18), Sc(196)), Size = new Size(Sc(200), Sc(22)) });
-            btnPowerCool = MakeButton("节能模式", Sc(16), Sc(222), btnW, btnH);
-            btnPowerAuto = MakeButton("智能模式", Sc(16) + btnW + gap, Sc(222), btnW, btnH);
-            btnPowerPerf = MakeButton("野兽模式", Sc(16) + (btnW + gap) * 2, Sc(222), btnW, btnH);
+            Controls.Add(new Label { Text = "性能模式 (Fn+Q)", Font = fontTitle, ForeColor = cText, Location = new Point(Sc(18), Sc(194)), Size = new Size(Sc(220), Sc(22)) });
+            btnPowerCool = MakeButton("节能模式", Sc(16), Sc(220), btnW3, btnH);
+            btnPowerAuto = MakeButton("智能模式", Sc(16) + btnW3 + gap, Sc(220), btnW3, btnH);
+            btnPowerPerf = MakeButton("野兽模式", Sc(16) + (btnW3 + gap) * 2, Sc(220), btnW3, btnH);
             Controls.AddRange(new Control[] { btnPowerCool, btnPowerAuto, btnPowerPerf });
+
+            // 区块 3：键盘背光 (Fn+空格)
+            Controls.Add(new Label { Text = "键盘背光 (Fn+空格)", Font = fontTitle, ForeColor = cText, Location = new Point(Sc(18), Sc(276)), Size = new Size(Sc(220), Sc(22)) });
+            int btnW4 = Sc(104);
+            btnBlOff  = MakeButton("关闭", Sc(16), Sc(302), btnW4, btnH);
+            btnBlLow  = MakeButton("低亮", Sc(16) + btnW4 + gap, Sc(302), btnW4, btnH);
+            btnBlHigh = MakeButton("高亮", Sc(16) + (btnW4 + gap) * 2, Sc(302), btnW4, btnH);
+            btnBlAuto = MakeButton("自动", Sc(16) + (btnW4 + gap) * 3, Sc(302), btnW4, btnH);
+            Controls.AddRange(new Control[] { btnBlOff, btnBlLow, btnBlHigh, btnBlAuto });
 
             // 底部状态栏 + 刷新
             statusTip = new ToolTip();
@@ -475,13 +610,13 @@ namespace YogaLite {
                 Text = "就绪 · 关闭窗口即彻底退出",
                 Font = fontSmall,
                 ForeColor = cMuted,
-                Location = new Point(Sc(18), Sc(286)),
-                Size = new Size(Sc(294), Sc(32)),
+                Location = new Point(Sc(18), Sc(362)),
+                Size = new Size(Sc(350), Sc(32)),
                 TextAlign = ContentAlignment.MiddleLeft
             };
             Controls.Add(lblStatus);
 
-            btnRefresh = MakeButton("刷新", Sc(320), Sc(284), Sc(84), Sc(34));
+            btnRefresh = MakeButton("刷新", Sc(378), Sc(360), Sc(84), Sc(34));
             Controls.Add(btnRefresh);
 
             SetAllButtonsEnabled(false);
@@ -493,6 +628,11 @@ namespace YogaLite {
             btnPowerCool.Click += (s, e) => RunAction(() => Hardware.SetPowerMode(PowerMode.Cool), "正在切换至节能模式并回读验证...");
             btnPowerAuto.Click += (s, e) => RunAction(() => Hardware.SetPowerMode(PowerMode.Auto), "正在切换至智能模式并回读验证...");
             btnPowerPerf.Click += (s, e) => RunAction(() => Hardware.SetPowerMode(PowerMode.Performance), "正在切换至野兽模式并回读验证...");
+
+            btnBlOff.Click  += (s, e) => RunAction(() => Hardware.SetBacklightMode(BacklightMode.Off),  "正在关闭键盘背光并回读验证...");
+            btnBlLow.Click  += (s, e) => RunAction(() => Hardware.SetBacklightMode(BacklightMode.Low),  "正在切换键盘背光至低亮并回读验证...");
+            btnBlHigh.Click += (s, e) => RunAction(() => Hardware.SetBacklightMode(BacklightMode.High), "正在切换键盘背光至高亮并回读验证...");
+            btnBlAuto.Click += (s, e) => RunAction(() => Hardware.SetBacklightMode(BacklightMode.Auto), "正在切换键盘背光至自动并回读验证...");
 
             btnRefresh.Click += (s, e) => TriggerRefresh();
             Shown += (s, e) => TriggerRefresh();
@@ -523,6 +663,10 @@ namespace YogaLite {
             btnPowerCool.Enabled = enabled;
             btnPowerAuto.Enabled = enabled;
             btnPowerPerf.Enabled = enabled;
+            btnBlOff.Enabled = enabled;
+            btnBlLow.Enabled = enabled;
+            btnBlHigh.Enabled = enabled;
+            btnBlAuto.Enabled = enabled;
             btnRefresh.Enabled = enabled;
         }
 
@@ -584,11 +728,12 @@ namespace YogaLite {
                 }
                 var cs = Hardware.GetChargeState();
                 var ps = Hardware.GetPowerState();
+                var bl = Hardware.GetBacklightState();
                 var batText = Hardware.BatteryPercentText();
                 PostToUi(delegate {
                     isBusy = false;
                     UseWaitCursor = false;
-                    ApplyState(cs, ps, batText, res.Message, res.Ok ? cGreen : cRed);
+                    ApplyState(cs, ps, bl, batText, res.Message, res.Ok ? cGreen : cRed);
                 });
             });
         }
@@ -603,16 +748,17 @@ namespace YogaLite {
             ThreadPool.QueueUserWorkItem(delegate {
                 var cs = Hardware.GetChargeState();
                 var ps = Hardware.GetPowerState();
+                var bl = Hardware.GetBacklightState();
                 var batText = Hardware.BatteryPercentText();
                 PostToUi(delegate {
                     isBusy = false;
                     UseWaitCursor = false;
-                    ApplyState(cs, ps, batText, null, cMuted);
+                    ApplyState(cs, ps, bl, batText, null, cMuted);
                 });
             });
         }
 
-        void ApplyState(ChargeState cs, PowerState ps, string batText, string customMsg, Color customColor) {
+        void ApplyState(ChargeState cs, PowerState ps, BacklightState bl, string batText, string customMsg, Color customColor) {
             btnRefresh.Enabled = true;
 
             if (cs.Available) {
@@ -661,12 +807,40 @@ namespace YogaLite {
             StyleButton(btnPowerAuto, ps.Available && ps.Mode == PowerMode.Auto, cAccent);
             StyleButton(btnPowerPerf, ps.Available && ps.Mode == PowerMode.Performance, cRed);
 
+            if (bl.Available) {
+                lblBacklightVal.Text = Hardware.BacklightDisplayName(bl.Mode);
+                if (bl.Mode == BacklightMode.Auto) lblBacklightVal.ForeColor = cGreen;
+                else if (bl.Mode == BacklightMode.Low || bl.Mode == BacklightMode.High || bl.Mode == BacklightMode.Unknown) lblBacklightVal.ForeColor = cAmber;
+                else lblBacklightVal.ForeColor = cText;
+                lblBacklightSub.Text = "EnergyDrv 实时状态";
+
+                btnBlOff.Enabled = true;
+                btnBlLow.Enabled = true;
+                btnBlHigh.Enabled = true;
+                btnBlAuto.Enabled = bl.AutoSupported;
+            } else {
+                lblBacklightVal.Text = "不可用";
+                lblBacklightVal.ForeColor = cRed;
+                lblBacklightSub.Text = "背光接口不可用";
+                btnBlOff.Enabled = false;
+                btnBlLow.Enabled = false;
+                btnBlHigh.Enabled = false;
+                btnBlAuto.Enabled = false;
+            }
+
+            StyleButton(btnBlOff,  bl.Available && bl.Mode == BacklightMode.Off,  cAccent);
+            StyleButton(btnBlLow,  bl.Available && bl.Mode == BacklightMode.Low,  cAmber);
+            StyleButton(btnBlHigh, bl.Available && bl.Mode == BacklightMode.High, cAmber);
+            StyleButton(btnBlAuto, bl.Available && bl.Mode == BacklightMode.Auto, cGreen);
+
             if (!string.IsNullOrEmpty(customMsg)) {
                 SetStatus(customMsg, customColor);
             } else if (!cs.Available && !string.IsNullOrEmpty(cs.Error)) {
                 SetStatus(cs.Error, cRed);
             } else if (!ps.Available && !string.IsNullOrEmpty(ps.Error)) {
                 SetStatus(ps.Error, cAmber);
+            } else if (!bl.Available && !string.IsNullOrEmpty(bl.Error)) {
+                SetStatus(bl.Error, cAmber);
             } else {
                 SetStatus("已刷新 (" + DateTime.Now.ToString("HH:mm:ss") + ") · 关闭窗口即彻底退出", cMuted);
             }

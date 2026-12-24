@@ -1,0 +1,82 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile yoga-lite.exe (.NET Framework 4.x csc.exe)
+        shell: pwsh
+        run: |
+          $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path $csc)) {
+            throw "csc.exe not found at $csc"
+          }
+          & $csc /nologo /warn:4 /warnaserror /codepage:65001 /target:winexe /optimize+ `
+            /reference:System.Windows.Forms.dll `
+            /reference:System.Drawing.dll `
+            /reference:System.ServiceProcess.dll `
+            /out:yoga-lite.exe yoga-lite.cs
+          if ($LASTEXITCODE -ne 0) {
+            throw "csc.exe failed with exit code $LASTEXITCODE"
+          }
+          Get-Item yoga-lite.exe | Format-List Name, Length
+
+      - name: Verify probe.ps1 syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD\probe.ps1", [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            throw "probe.ps1 has $($errors.Count) syntax error(s)"
+          }
+          Write-Host "probe.ps1 syntax OK"
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path yoga-lite.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  yoga-lite.exe" | Set-Content -Path SHA256SUMS.txt -Encoding ascii
+          Get-Content SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: yoga-lite-windows
+          path: |
+            yoga-lite.exe
+            SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $prev = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $env:TAG *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prev
+          if ($exists) {
+            gh release upload $env:TAG yoga-lite.exe SHA256SUMS.txt --clobber
+          } else {
+            gh release create $env:TAG yoga-lite.exe SHA256SUMS.txt --title $env:TAG --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to publish GitHub Release for $env:TAG"
+          }

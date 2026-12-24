@@ -5,7 +5,7 @@ if not exist "%CSC%" (
     set "CSC=%SystemRoot%\Microsoft.NET\Framework\v4.0.30319\csc.exe"
 )
 if not exist "%CSC%" (
-    echo ERROR: csc.exe not found under %SystemRoot%\Microsoft.NET\Framework(64)\v4.0.30319
+    echo ERROR: csc.exe not found under %SystemRoot%\Microsoft.NET\Framework64 or Framework
     pause
     exit /b 1
 )
