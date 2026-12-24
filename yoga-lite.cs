@@ -9,11 +9,25 @@ using Microsoft.Win32.SafeHandles;
 
 namespace YogaLite {
     static class Native {
+        const uint GENERIC_READ = 0x80000000u;
+        const uint GENERIC_WRITE = 0x40000000u;
+        const uint FILE_SHARE_READ = 1u;
+        const uint FILE_SHARE_WRITE = 2u;
+        const uint OPEN_EXISTING = 3u;
+        const uint FILE_ATTRIBUTE_NORMAL = 0x80u;
+
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
 
         [DllImport("dwmapi.dll")]
-        public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
+
+        public static void ApplyDarkTitleBar(IntPtr hwnd) {
+            int v = 1;
+            if (DwmSetWindowAttribute(hwnd, 20, ref v, 4) != 0) {
+                DwmSetWindowAttribute(hwnd, 19, ref v, 4);
+            }
+        }
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         static extern SafeFileHandle CreateFile(
@@ -28,20 +42,15 @@ namespace YogaLite {
             out uint lpOutBuffer, uint nOutBufferSize,
             out uint lpBytesReturned, IntPtr lpOverlapped);
 
-        static SafeFileHandle OpenEnergyDrv() {
-            return CreateFile(@"\\.\EnergyDrv", 3, 3, IntPtr.Zero, 3, 0x80, IntPtr.Zero);
+        static SafeFileHandle OpenEnergyDrv(bool writeAccess) {
+            uint access = writeAccess ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+            return CreateFile(@"\\.\EnergyDrv", access, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
         }
 
-        public static int TryOpenEnergyDrv() {
-            using (var h = OpenEnergyDrv()) {
-                return h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
-            }
-        }
-
-        public static uint SendEnergyIoctl(uint ioctlCode, uint inputValue) {
-            using (var h = OpenEnergyDrv()) {
+        public static uint SendEnergyIoctl(uint ioctlCode, uint inputValue, bool writeAccess) {
+            using (var h = OpenEnergyDrv(writeAccess)) {
                 if (h.IsInvalid) {
-                    throw new Exception("无法打开 \\\\.\\EnergyDrv (Win32 Error " + Marshal.GetLastWin32Error() + ")");
+                    throw new Exception("EnergyDrv 不可用 (Win32 Error " + Marshal.GetLastWin32Error() + ")");
                 }
                 uint outVal;
                 uint bytesRet;
@@ -53,9 +62,24 @@ namespace YogaLite {
         }
     }
 
+    enum ChargeMode {
+        Unavailable,
+        Normal,
+        Conservation,
+        RapidCharge
+    }
+
+    enum PowerMode {
+        Unavailable,
+        Cool,
+        Auto,
+        Performance,
+        Unknown
+    }
+
     class ChargeState {
         public bool Available;
-        public string Mode; // Normal, Conservation, RapidCharge, Unavailable
+        public ChargeMode Mode;
         public bool RapidSupported;
         public uint Raw;
         public string Error;
@@ -63,10 +87,13 @@ namespace YogaLite {
 
     class PowerState {
         public bool Available;
-        public string Mode; // Cool, Auto, Performance, Unknown(n), Unavailable
+        public PowerMode Mode;
         public bool CapCool;
         public bool CapAuto;
         public bool CapPerformance;
+        public int RawAuto;
+        public int RawCurrent;
+        public string Error;
     }
 
     class ActionResult {
@@ -79,16 +106,24 @@ namespace YogaLite {
         const string VantageRegSubKey = @"Software\Lenovo\VantageService\AddinData\IdeaNotebookAddin";
         const string PowerRegSubKey = @"SYSTEM\CurrentControlSet\Services\LITSSVC\LNBITS\IC\MMC";
 
-        public static ChargeState GetChargeState() {
-            int err = Native.TryOpenEnergyDrv();
-            if (err != 0) {
-                return new ChargeState { Available = false, Mode = "Unavailable", Error = "EnergyDrv 不可用 (错误码 " + err + ")" };
+        public static string FormatExceptionMessage(Exception ex) {
+            if (ex == null) return "";
+            string msg = ex.Message ?? "";
+            if (ex.InnerException != null && !string.IsNullOrEmpty(ex.InnerException.Message)) {
+                if (msg.IndexOf(ex.InnerException.Message, StringComparison.OrdinalIgnoreCase) < 0) {
+                    msg = msg + " (" + ex.InnerException.Message + ")";
+                }
             }
+            return msg;
+        }
+
+        public static ChargeState GetChargeState() {
             try {
-                uint raw = Native.SendEnergyIoctl(IOCTL_CHARGE_MODE, 0xFFu);
-                string mode = "Normal";
-                if ((raw & 0x20u) != 0) mode = "Conservation";
-                else if ((raw & 0x04u) != 0) mode = "RapidCharge";
+                uint raw = Native.SendEnergyIoctl(IOCTL_CHARGE_MODE, 0xFFu, false);
+                ChargeMode mode;
+                if ((raw & 0x20u) != 0) mode = ChargeMode.Conservation;
+                else if ((raw & 0x04u) != 0) mode = ChargeMode.RapidCharge;
+                else mode = ChargeMode.Normal;
                 return new ChargeState {
                     Available = true,
                     Mode = mode,
@@ -96,44 +131,53 @@ namespace YogaLite {
                     Raw = raw
                 };
             } catch (Exception ex) {
-                return new ChargeState { Available = false, Mode = "Unavailable", Error = ex.Message };
+                return new ChargeState { Available = false, Mode = ChargeMode.Unavailable, Error = ex.Message };
             }
         }
 
-        static void SyncVantageMirror(string target) {
+        static void SyncVantageMirror(ChargeMode target) {
             try {
                 using (var key = Registry.CurrentUser.OpenSubKey(VantageRegSubKey, true)) {
                     if (key != null) {
                         string val = "Normal";
-                        if (target == "Conservation") val = "Storage";
-                        else if (target == "RapidCharge") val = "Quick";
+                        if (target == ChargeMode.Conservation) val = "Storage";
+                        else if (target == ChargeMode.RapidCharge) val = "Quick";
                         key.SetValue("BatteryChargeMode", val, RegistryValueKind.String);
                     }
                 }
             } catch { }
         }
 
-        public static ActionResult SetChargeMode(string target) {
+        public static ActionResult SetChargeMode(ChargeMode target) {
+            if (target == ChargeMode.Unavailable) {
+                return new ActionResult { Ok = false, Message = "无效的目标充电模式" };
+            }
             var st = GetChargeState();
             if (!st.Available) return new ActionResult { Ok = false, Message = st.Error };
-            if (target == "RapidCharge" && !st.RapidSupported) return new ActionResult { Ok = false, Message = "当前硬件不支持快充模式" };
+            if (target == ChargeMode.RapidCharge && !st.RapidSupported) return new ActionResult { Ok = false, Message = "当前硬件不支持快充模式" };
             if (st.Mode == target) {
                 SyncVantageMirror(target);
                 return new ActionResult { Ok = true, Message = "当前已是该充电模式（已回读确认）" };
             }
 
             uint[] codes;
-            if (target == "Conservation") {
-                codes = (st.Mode == "RapidCharge") ? new uint[] { 0x8u, 0x3u } : new uint[] { 0x3u };
-            } else if (target == "Normal") {
-                codes = (st.Mode == "Conservation") ? new uint[] { 0x5u } : new uint[] { 0x8u };
+            if (target == ChargeMode.Conservation) {
+                codes = (st.Mode == ChargeMode.RapidCharge) ? new uint[] { 0x8u, 0x3u } : new uint[] { 0x3u };
+            } else if (target == ChargeMode.Normal) {
+                codes = (st.Mode == ChargeMode.Conservation) ? new uint[] { 0x5u } : new uint[] { 0x8u };
             } else {
-                codes = (st.Mode == "Conservation") ? new uint[] { 0x5u, 0x7u } : new uint[] { 0x7u };
+                codes = (st.Mode == ChargeMode.Conservation) ? new uint[] { 0x5u, 0x7u } : new uint[] { 0x7u };
             }
 
             try {
-                for (int i = 0; i < codes.Length; i++) {
-                    Native.SendEnergyIoctl(IOCTL_CHARGE_MODE, codes[i]);
+                Native.SendEnergyIoctl(IOCTL_CHARGE_MODE, codes[0], true);
+                if (codes.Length == 2) {
+                    for (int i = 0; i < 6; i++) {
+                        Thread.Sleep(50);
+                        var mid = GetChargeState();
+                        if (mid.Available && mid.Mode == ChargeMode.Normal) break;
+                    }
+                    Native.SendEnergyIoctl(IOCTL_CHARGE_MODE, codes[1], true);
                 }
                 for (int i = 0; i < 12; i++) {
                     Thread.Sleep(50);
@@ -144,49 +188,79 @@ namespace YogaLite {
                     }
                 }
                 var after = GetChargeState();
+                if (!after.Available && !string.IsNullOrEmpty(after.Error)) {
+                    return new ActionResult { Ok = false, Message = "指令已发送，但回读失败：" + after.Error };
+                }
                 return new ActionResult { Ok = false, Message = "指令已发送，但固件回读仍为" + ChargeDisplayName(after.Mode) };
             } catch (Exception ex) {
-                return new ActionResult { Ok = false, Message = "切换失败：" + ex.Message };
+                return new ActionResult { Ok = false, Message = "切换失败：" + FormatExceptionMessage(ex) };
+            }
+        }
+
+        static bool TryCheckLitsServiceRunning(out string error) {
+            try {
+                using (var svc = new ServiceController("LITSSVC")) {
+                    if (svc.Status == ServiceControllerStatus.Running) {
+                        error = null;
+                        return true;
+                    }
+                    error = "LITSSVC 服务未运行 (当前状态: " + svc.Status + ")";
+                    return false;
+                }
+            } catch (Exception ex) {
+                error = "无法访问 LITSSVC 服务：" + FormatExceptionMessage(ex);
+                return false;
             }
         }
 
         public static PowerState GetPowerState() {
             try {
                 using (var key = Registry.LocalMachine.OpenSubKey(PowerRegSubKey, false)) {
-                    if (key == null) return new PowerState { Available = false, Mode = "Unavailable" };
+                    if (key == null) {
+                        return new PowerState { Available = false, Mode = PowerMode.Unavailable, Error = "未检测到 LITSSVC 性能模式接口" };
+                    }
                     object curObj = key.GetValue("CurrentSetting");
                     object autoObj = key.GetValue("AutomaticModeSetting");
                     object capObj = key.GetValue("Capability");
                     if (curObj == null || autoObj == null || capObj == null) {
-                        return new PowerState { Available = false, Mode = "Unavailable" };
+                        return new PowerState { Available = false, Mode = PowerMode.Unavailable, Error = "未检测到 LITSSVC 性能模式接口" };
+                    }
+                    string svcErr;
+                    if (!TryCheckLitsServiceRunning(out svcErr)) {
+                        return new PowerState { Available = false, Mode = PowerMode.Unavailable, Error = svcErr };
                     }
                     int cur = Convert.ToInt32(curObj);
                     int auto = Convert.ToInt32(autoObj);
                     int cap = Convert.ToInt32(capObj);
 
-                    string mode;
-                    if (auto == 2) mode = "Auto";
-                    else if (auto == 1 && cur == 1) mode = "Cool";
-                    else if (auto == 1 && cur == 3) mode = "Performance";
-                    else mode = "Unknown(" + cur + ")";
+                    PowerMode mode;
+                    if (auto == 2) mode = PowerMode.Auto;
+                    else if (auto == 1 && cur == 1) mode = PowerMode.Cool;
+                    else if (auto == 1 && cur == 3) mode = PowerMode.Performance;
+                    else mode = PowerMode.Unknown;
 
                     return new PowerState {
                         Available = true,
                         Mode = mode,
                         CapAuto = (cap & 1) == 0,
                         CapCool = (cap & 2) != 0,
-                        CapPerformance = (cap & 8) != 0
+                        CapPerformance = (cap & 8) != 0,
+                        RawAuto = auto,
+                        RawCurrent = cur
                     };
                 }
-            } catch {
-                return new PowerState { Available = false, Mode = "Unavailable" };
+            } catch (Exception ex) {
+                return new PowerState { Available = false, Mode = PowerMode.Unavailable, Error = "读取性能模式失败：" + FormatExceptionMessage(ex) };
             }
         }
 
-        public static ActionResult SetPowerMode(string target) {
+        public static ActionResult SetPowerMode(PowerMode target) {
+            if (target != PowerMode.Cool && target != PowerMode.Auto && target != PowerMode.Performance) {
+                return new ActionResult { Ok = false, Message = "无效的目标性能模式" };
+            }
             var st = GetPowerState();
-            if (!st.Available) return new ActionResult { Ok = false, Message = "未检测到 LITSSVC 性能模式接口" };
-            if ((target == "Cool" && !st.CapCool) || (target == "Auto" && !st.CapAuto) || (target == "Performance" && !st.CapPerformance)) {
+            if (!st.Available) return new ActionResult { Ok = false, Message = st.Error ?? "未检测到 LITSSVC 性能模式接口" };
+            if ((target == PowerMode.Cool && !st.CapCool) || (target == PowerMode.Auto && !st.CapAuto) || (target == PowerMode.Performance && !st.CapPerformance)) {
                 return new ActionResult { Ok = false, Message = "本机不支持该性能档位" };
             }
             if (st.Mode == target) {
@@ -194,8 +268,8 @@ namespace YogaLite {
             }
 
             int code = 135;
-            if (target == "Cool") code = 146;
-            else if (target == "Performance") code = 148;
+            if (target == PowerMode.Cool) code = 146;
+            else if (target == PowerMode.Performance) code = 148;
 
             try {
                 using (var svc = new ServiceController("LITSSVC")) {
@@ -212,32 +286,60 @@ namespace YogaLite {
                     }
                 }
                 var after = GetPowerState();
-                return new ActionResult { Ok = false, Message = "控制码已发送，但回读仍为" + PowerDisplayName(after.Mode) };
+                if (!after.Available && !string.IsNullOrEmpty(after.Error)) {
+                    return new ActionResult { Ok = false, Message = "控制码已发送，但回读失败：" + after.Error };
+                }
+                return new ActionResult { Ok = false, Message = "控制码已发送，但回读仍为" + PowerDisplayName(after) };
             } catch (Exception ex) {
-                return new ActionResult { Ok = false, Message = "切换失败：" + ex.Message };
+                return new ActionResult { Ok = false, Message = "切换失败：" + FormatExceptionMessage(ex) };
             }
         }
 
-        public static string ChargeDisplayName(string mode) {
-            if (mode == "Normal") return "普通模式";
-            if (mode == "Conservation") return "养护模式";
-            if (mode == "RapidCharge") return "快充模式";
+        public static string ChargeDisplayName(ChargeMode mode) {
+            if (mode == ChargeMode.Normal) return "普通模式";
+            if (mode == ChargeMode.Conservation) return "养护模式";
+            if (mode == ChargeMode.RapidCharge) return "快充模式";
             return "不可用";
         }
 
-        public static string PowerDisplayName(string mode) {
-            if (mode == "Cool") return "节能模式";
-            if (mode == "Auto") return "智能模式";
-            if (mode == "Performance") return "野兽模式";
-            if (mode != null && mode.StartsWith("Unknown")) return "未知 (" + mode + ")";
+        public static string PowerDisplayName(PowerMode mode) {
+            if (mode == PowerMode.Cool) return "节能模式";
+            if (mode == PowerMode.Auto) return "智能模式";
+            if (mode == PowerMode.Performance) return "野兽模式";
+            if (mode == PowerMode.Unknown) return "未知";
             return "不可用";
+        }
+
+        public static string PowerDisplayName(PowerState st) {
+            if (st == null || !st.Available) return "不可用";
+            if (st.Mode == PowerMode.Unknown) {
+                return "未知 (" + st.RawAuto + "/" + st.RawCurrent + ")";
+            }
+            return PowerDisplayName(st.Mode);
         }
 
         public static string BatteryPercentText() {
             try {
                 var ps = SystemInformation.PowerStatus;
-                int pct = (int)Math.Round(ps.BatteryLifePercent * 100.0);
-                string ac = (ps.PowerLineStatus == PowerLineStatus.Online) ? "接通电源" : "电池供电";
+                if ((ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) != 0) {
+                    return "无电池";
+                }
+                string ac;
+                switch (ps.PowerLineStatus) {
+                    case PowerLineStatus.Online:
+                        ac = "接通电源";
+                        break;
+                    case PowerLineStatus.Offline:
+                        ac = "电池供电";
+                        break;
+                    default:
+                        ac = "电源状态未知";
+                        break;
+                }
+                if ((ps.BatteryChargeStatus & BatteryChargeStatus.Unknown) != 0 || ps.BatteryLifePercent < 0f || ps.BatteryLifePercent > 1f) {
+                    return "电量未知 · " + ac;
+                }
+                int pct = Math.Max(0, Math.Min(100, (int)Math.Round(ps.BatteryLifePercent * 100.0)));
                 return pct + "% · " + ac;
             } catch {
                 return "";
@@ -246,12 +348,14 @@ namespace YogaLite {
     }
 
     class MainForm : Form {
+        bool isBusy;
         readonly bool isDark;
         readonly double scale;
         readonly Color cBg, cCard, cBorder, cText, cMuted, cBtnBg, cBtnBorder, cAccent, cAccentFg, cGreen, cAmber, cRed;
         readonly Font fontTitle, fontVal, fontBtn, fontBtnAct, fontSmall;
 
-        readonly Label lblChargeVal, lblBatSub, lblPowerVal, lblStatus;
+        readonly Label lblChargeVal, lblBatSub, lblPowerVal, lblPowerSub, lblStatus;
+        readonly ToolTip statusTip;
         readonly Button btnChargeNormal, btnChargeCons, btnChargeRapid;
         readonly Button btnPowerCool, btnPowerAuto, btnPowerPerf;
         readonly Button btnRefresh;
@@ -320,8 +424,7 @@ namespace YogaLite {
 
             HandleCreated += (s, e) => {
                 if (isDark) {
-                    int v = 1;
-                    Native.DwmSetWindowAttribute(Handle, 20, ref v, 4);
+                    Native.ApplyDarkTitleBar(Handle);
                 }
             };
 
@@ -348,7 +451,8 @@ namespace YogaLite {
             card.Controls.Add(new Label { Text = "当前性能模式 (Fn+Q)", Font = fontSmall, ForeColor = cMuted, Location = new Point(Sc(210), Sc(12)), Size = new Size(Sc(164), Sc(18)) });
             lblPowerVal = new Label { Text = "读取中...", Font = fontVal, ForeColor = cText, Location = new Point(Sc(210), Sc(32)), Size = new Size(Sc(164), Sc(26)) };
             card.Controls.Add(lblPowerVal);
-            card.Controls.Add(new Label { Text = "LITSSVC 实时状态", Font = fontSmall, ForeColor = cMuted, Location = new Point(Sc(210), Sc(60)), Size = new Size(Sc(164), Sc(18)) });
+            lblPowerSub = new Label { Text = "LITSSVC 实时状态", Font = fontSmall, ForeColor = cMuted, Location = new Point(Sc(210), Sc(60)), Size = new Size(Sc(164), Sc(18)) };
+            card.Controls.Add(lblPowerSub);
 
             // 区块 1：电池充电模式
             Controls.Add(new Label { Text = "电池充电模式", Font = fontTitle, ForeColor = cText, Location = new Point(Sc(18), Sc(112)), Size = new Size(Sc(200), Sc(22)) });
@@ -366,6 +470,7 @@ namespace YogaLite {
             Controls.AddRange(new Control[] { btnPowerCool, btnPowerAuto, btnPowerPerf });
 
             // 底部状态栏 + 刷新
+            statusTip = new ToolTip();
             lblStatus = new Label {
                 Text = "就绪 · 关闭窗口即彻底退出",
                 Font = fontSmall,
@@ -379,16 +484,46 @@ namespace YogaLite {
             btnRefresh = MakeButton("刷新", Sc(320), Sc(284), Sc(84), Sc(34));
             Controls.Add(btnRefresh);
 
-            btnChargeNormal.Click += (s, e) => RunAction(() => Hardware.SetChargeMode("Normal"), "正在切换至普通模式并回读验证...");
-            btnChargeCons.Click   += (s, e) => RunAction(() => Hardware.SetChargeMode("Conservation"), "正在切换至养护模式并回读验证...");
-            btnChargeRapid.Click  += (s, e) => RunAction(() => Hardware.SetChargeMode("RapidCharge"), "正在切换至快充模式并回读验证...");
+            SetAllButtonsEnabled(false);
 
-            btnPowerCool.Click += (s, e) => RunAction(() => Hardware.SetPowerMode("Cool"), "正在切换至节能模式并回读验证...");
-            btnPowerAuto.Click += (s, e) => RunAction(() => Hardware.SetPowerMode("Auto"), "正在切换至智能模式并回读验证...");
-            btnPowerPerf.Click += (s, e) => RunAction(() => Hardware.SetPowerMode("Performance"), "正在切换至野兽模式并回读验证...");
+            btnChargeNormal.Click += (s, e) => RunAction(() => Hardware.SetChargeMode(ChargeMode.Normal), "正在切换至普通模式并回读验证...");
+            btnChargeCons.Click   += (s, e) => RunAction(() => Hardware.SetChargeMode(ChargeMode.Conservation), "正在切换至养护模式并回读验证...");
+            btnChargeRapid.Click  += (s, e) => RunAction(() => Hardware.SetChargeMode(ChargeMode.RapidCharge), "正在切换至快充模式并回读验证...");
 
-            btnRefresh.Click += (s, e) => RefreshAll(null, cMuted);
-            Shown += (s, e) => RefreshAll(null, cMuted);
+            btnPowerCool.Click += (s, e) => RunAction(() => Hardware.SetPowerMode(PowerMode.Cool), "正在切换至节能模式并回读验证...");
+            btnPowerAuto.Click += (s, e) => RunAction(() => Hardware.SetPowerMode(PowerMode.Auto), "正在切换至智能模式并回读验证...");
+            btnPowerPerf.Click += (s, e) => RunAction(() => Hardware.SetPowerMode(PowerMode.Performance), "正在切换至野兽模式并回读验证...");
+
+            btnRefresh.Click += (s, e) => TriggerRefresh();
+            Shown += (s, e) => TriggerRefresh();
+        }
+
+        protected override void Dispose(bool disposing) {
+            if (disposing) {
+                if (fontTitle != null) fontTitle.Dispose();
+                if (fontVal != null) fontVal.Dispose();
+                if (fontBtn != null) fontBtn.Dispose();
+                if (fontBtnAct != null) fontBtnAct.Dispose();
+                if (fontSmall != null) fontSmall.Dispose();
+                if (statusTip != null) statusTip.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        void SetStatus(string text, Color color) {
+            lblStatus.Text = text;
+            lblStatus.ForeColor = color;
+            statusTip.SetToolTip(lblStatus, text);
+        }
+
+        void SetAllButtonsEnabled(bool enabled) {
+            btnChargeNormal.Enabled = enabled;
+            btnChargeCons.Enabled = enabled;
+            btnChargeRapid.Enabled = enabled;
+            btnPowerCool.Enabled = enabled;
+            btnPowerAuto.Enabled = enabled;
+            btnPowerPerf.Enabled = enabled;
+            btnRefresh.Enabled = enabled;
         }
 
         Button MakeButton(string text, int x, int y, int w, int h) {
@@ -421,27 +556,69 @@ namespace YogaLite {
             }
         }
 
-        void RunAction(Func<ActionResult> action, string pendingText) {
-            UseWaitCursor = true;
-            lblStatus.Text = pendingText;
-            lblStatus.ForeColor = cMuted;
-            Application.DoEvents();
+        void PostToUi(Action callback) {
+            if (IsDisposed || !IsHandleCreated) return;
             try {
-                var res = action();
-                RefreshAll(res.Message, res.Ok ? cGreen : cRed);
-            } finally {
-                UseWaitCursor = false;
+                BeginInvoke((MethodInvoker)delegate {
+                    if (IsDisposed) return;
+                    callback();
+                });
+            } catch (ObjectDisposedException) {
+            } catch (InvalidOperationException) {
             }
         }
 
-        void RefreshAll(string customMsg, Color customColor) {
-            var cs = Hardware.GetChargeState();
-            var ps = Hardware.GetPowerState();
+        void RunAction(Func<ActionResult> action, string pendingText) {
+            if (isBusy) return;
+            isBusy = true;
+            UseWaitCursor = true;
+            SetAllButtonsEnabled(false);
+            SetStatus(pendingText, cMuted);
+
+            ThreadPool.QueueUserWorkItem(delegate {
+                ActionResult res;
+                try {
+                    res = action();
+                } catch (Exception ex) {
+                    res = new ActionResult { Ok = false, Message = "操作异常：" + Hardware.FormatExceptionMessage(ex) };
+                }
+                var cs = Hardware.GetChargeState();
+                var ps = Hardware.GetPowerState();
+                var batText = Hardware.BatteryPercentText();
+                PostToUi(delegate {
+                    isBusy = false;
+                    UseWaitCursor = false;
+                    ApplyState(cs, ps, batText, res.Message, res.Ok ? cGreen : cRed);
+                });
+            });
+        }
+
+        void TriggerRefresh() {
+            if (isBusy) return;
+            isBusy = true;
+            UseWaitCursor = true;
+            SetAllButtonsEnabled(false);
+            SetStatus("正在读取硬件状态...", cMuted);
+
+            ThreadPool.QueueUserWorkItem(delegate {
+                var cs = Hardware.GetChargeState();
+                var ps = Hardware.GetPowerState();
+                var batText = Hardware.BatteryPercentText();
+                PostToUi(delegate {
+                    isBusy = false;
+                    UseWaitCursor = false;
+                    ApplyState(cs, ps, batText, null, cMuted);
+                });
+            });
+        }
+
+        void ApplyState(ChargeState cs, PowerState ps, string batText, string customMsg, Color customColor) {
+            btnRefresh.Enabled = true;
 
             if (cs.Available) {
                 lblChargeVal.Text = Hardware.ChargeDisplayName(cs.Mode);
-                if (cs.Mode == "Conservation") lblChargeVal.ForeColor = cGreen;
-                else if (cs.Mode == "RapidCharge") lblChargeVal.ForeColor = cAmber;
+                if (cs.Mode == ChargeMode.Conservation) lblChargeVal.ForeColor = cGreen;
+                else if (cs.Mode == ChargeMode.RapidCharge) lblChargeVal.ForeColor = cAmber;
                 else lblChargeVal.ForeColor = cText;
 
                 btnChargeNormal.Enabled = true;
@@ -454,17 +631,19 @@ namespace YogaLite {
                 btnChargeCons.Enabled = false;
                 btnChargeRapid.Enabled = false;
             }
-            lblBatSub.Text = Hardware.BatteryPercentText();
+            lblBatSub.Text = batText;
 
-            StyleButton(btnChargeNormal, cs.Available && cs.Mode == "Normal", cAccent);
-            StyleButton(btnChargeCons,   cs.Available && cs.Mode == "Conservation", cGreen);
-            StyleButton(btnChargeRapid,  cs.Available && cs.Mode == "RapidCharge", cAmber);
+            StyleButton(btnChargeNormal, cs.Available && cs.Mode == ChargeMode.Normal, cAccent);
+            StyleButton(btnChargeCons,   cs.Available && cs.Mode == ChargeMode.Conservation, cGreen);
+            StyleButton(btnChargeRapid,  cs.Available && cs.Mode == ChargeMode.RapidCharge, cAmber);
 
             if (ps.Available) {
-                lblPowerVal.Text = Hardware.PowerDisplayName(ps.Mode);
-                if (ps.Mode == "Cool") lblPowerVal.ForeColor = cGreen;
-                else if (ps.Mode == "Performance") lblPowerVal.ForeColor = cRed;
+                lblPowerVal.Text = Hardware.PowerDisplayName(ps);
+                if (ps.Mode == PowerMode.Cool) lblPowerVal.ForeColor = cGreen;
+                else if (ps.Mode == PowerMode.Performance) lblPowerVal.ForeColor = cRed;
+                else if (ps.Mode == PowerMode.Unknown) lblPowerVal.ForeColor = cAmber;
                 else lblPowerVal.ForeColor = cAccent;
+                lblPowerSub.Text = "LITSSVC 实时状态";
 
                 btnPowerCool.Enabled = ps.CapCool;
                 btnPowerAuto.Enabled = ps.CapAuto;
@@ -472,21 +651,24 @@ namespace YogaLite {
             } else {
                 lblPowerVal.Text = "不可用";
                 lblPowerVal.ForeColor = cRed;
+                lblPowerSub.Text = "LITSSVC 不可用";
                 btnPowerCool.Enabled = false;
                 btnPowerAuto.Enabled = false;
                 btnPowerPerf.Enabled = false;
             }
 
-            StyleButton(btnPowerCool, ps.Available && ps.Mode == "Cool", cGreen);
-            StyleButton(btnPowerAuto, ps.Available && ps.Mode == "Auto", cAccent);
-            StyleButton(btnPowerPerf, ps.Available && ps.Mode == "Performance", cRed);
+            StyleButton(btnPowerCool, ps.Available && ps.Mode == PowerMode.Cool, cGreen);
+            StyleButton(btnPowerAuto, ps.Available && ps.Mode == PowerMode.Auto, cAccent);
+            StyleButton(btnPowerPerf, ps.Available && ps.Mode == PowerMode.Performance, cRed);
 
             if (!string.IsNullOrEmpty(customMsg)) {
-                lblStatus.Text = customMsg;
-                lblStatus.ForeColor = customColor;
+                SetStatus(customMsg, customColor);
+            } else if (!cs.Available && !string.IsNullOrEmpty(cs.Error)) {
+                SetStatus(cs.Error, cRed);
+            } else if (!ps.Available && !string.IsNullOrEmpty(ps.Error)) {
+                SetStatus(ps.Error, cAmber);
             } else {
-                lblStatus.Text = "已刷新 (" + DateTime.Now.ToString("HH:mm:ss") + ") · 关闭窗口即彻底退出";
-                lblStatus.ForeColor = cMuted;
+                SetStatus("已刷新 (" + DateTime.Now.ToString("HH:mm:ss") + ") · 关闭窗口即彻底退出", cMuted);
             }
         }
     }

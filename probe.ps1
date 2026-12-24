@@ -1,4 +1,4 @@
-# yoga-lite read-only hardware interface probe (82Y7 / Lenovo Yoga Pro 7 14IRH8)
+# yoga-lite read-only hardware interface probe (Lenovo Yoga / IdeaPad)
 # Strictly READ-ONLY: does not write to EnergyDrv, WMI, Registry, or Services.
 
 $ErrorActionPreference = 'Continue'
@@ -94,16 +94,19 @@ public static class EnergyDrvProbe {
             }
             bool rapid = ((outBuf >> 2) & 1u) != 0;
             bool cons  = ((outBuf >> 5) & 1u) != 0;
-            string decoded = rapid ? "RapidCharge" : (cons ? "Conservation" : "Normal");
-            return String.Format("CreateFile(write={0}) OK | BytesRet={1} | Raw=0x{2:X8} | SetBits=[{3}] | Decoded(bit2=Rapid,bit5=Cons)={4}",
-                requestWriteAccess, bytesRet, outBuf, string.Join(",", setBits), decoded);
+            bool rapidCap = ((outBuf >> 17) & 1u) != 0;
+            string decoded = cons ? "Conservation" : (rapid ? "RapidCharge" : "Normal");
+            return String.Format("CreateFile(write={0}) OK | BytesRet={1} | Raw=0x{2:X8} | SetBits=[{3}] | Decoded(bit5=Cons,bit2=Rapid)={4} | RapidCap(bit17)={5}",
+                requestWriteAccess, bytesRet, outBuf, string.Join(",", setBits), decoded, rapidCap);
         } finally {
             CloseHandle(h);
         }
     }
 }
 "@
-Add-Type -TypeDefinition $csCode -Language CSharp
+if (-not ('EnergyDrvProbe' -as [type])) {
+    Add-Type -TypeDefinition $csCode -Language CSharp
+}
 Log ("ReadOnly handle : " + [EnergyDrvProbe]::ProbeReadOnly($false))
 Log ("ReadWrite handle: " + [EnergyDrvProbe]::ProbeReadOnly($true))
 
@@ -114,13 +117,17 @@ if ($bat) {
 
 Log ""
 Log "=== 4. WMI CLASSES IN root\WMI ==="
-$wmiClasses = Get-CimClass -Namespace root\WMI | Where-Object { $_.CimClassName -match 'Lenovo|VPC|ITS|Thermal|GameZone|SmartFan|DYTC|Fn|PowerMode' } | Sort-Object CimClassName
-foreach ($c in $wmiClasses) {
-    $methods = ($c.CimClassMethods | ForEach-Object { $_.Name }) -join ', '
-    $props = ($c.CimClassProperties | Where-Object { $_.Name -notin @('Active','InstanceName') } | ForEach-Object { $_.Name }) -join ', '
-    Log ("Class: " + $c.CimClassName)
-    if ($methods) { Log ("  Methods: " + $methods) }
-    if ($props)   { Log ("  Props  : " + $props) }
+try {
+    $wmiClasses = Get-CimClass -Namespace root\WMI -ErrorAction Stop | Where-Object { $_.CimClassName -match 'Lenovo|VPC|ITS|Thermal|GameZone|SmartFan|DYTC|Fn|PowerMode' } | Sort-Object CimClassName
+    foreach ($c in $wmiClasses) {
+        $methods = ($c.CimClassMethods | ForEach-Object { $_.Name }) -join ', '
+        $props = ($c.CimClassProperties | Where-Object { $_.Name -notin @('Active','InstanceName') } | ForEach-Object { $_.Name }) -join ', '
+        Log ("Class: " + $c.CimClassName)
+        if ($methods) { Log ("  Methods: " + $methods) }
+        if ($props)   { Log ("  Props  : " + $props) }
+    }
+} catch {
+    Log ("Get-CimClass(root\WMI) FAILED: " + $_.Exception.Message)
 }
 
 Log ""

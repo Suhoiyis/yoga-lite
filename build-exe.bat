@@ -1,15 +1,18 @@
 @echo off
 setlocal
-set "CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+set "CSC=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if not exist "%CSC%" (
-    echo ERROR: csc.exe not found at %CSC%
+    set "CSC=%SystemRoot%\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+)
+if not exist "%CSC%" (
+    echo ERROR: csc.exe not found under %SystemRoot%\Microsoft.NET\Framework(64)\v4.0.30319
     pause
     exit /b 1
 )
 taskkill /F /IM yoga-lite.exe >nul 2>&1
-timeout /t 1 /nobreak >nul
+if not errorlevel 1 ping -n 2 127.0.0.1 >nul
 echo Compiling standalone native yoga-lite.exe ...
-"%CSC%" /nologo /target:winexe /optimize+ /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.ServiceProcess.dll /out:"%~dp0yoga-lite.exe" "%~dp0yoga-lite.cs"
+"%CSC%" /nologo /codepage:65001 /target:winexe /optimize+ /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.ServiceProcess.dll /out:"%~dp0yoga-lite.exe" "%~dp0yoga-lite.cs"
 if errorlevel 1 (
     echo Compile FAILED.
     pause

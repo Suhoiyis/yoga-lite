@@ -30,7 +30,7 @@
 无需安装 Visual Studio 或 .NET SDK，直接利用 Windows 内置的 `csc.exe` 即可一键构建：
 
 1. 克隆或下载本仓库。
-2. 双击运行 `build-exe.bat`，脚本会自动调用 `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe` 编译生成原生单文件 `yoga-lite.exe` 并立即启动。
+2. 双击运行 `build-exe.bat`，脚本会自动调用 `%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`（若不存在则回退至 32 位 `Framework` 目录）编译生成原生单文件 `yoga-lite.exe` 并立即启动。
 3. 编译完成后，日常只需双击 `yoga-lite.exe`（可右键固定到任务栏或发送到桌面快捷方式）。
 
 ### 其他机型只读探测
@@ -43,6 +43,7 @@
 - **电池充电模式（`\\.\EnergyDrv`）**：通过 `CreateFile` / `DeviceIoControl` 发送 IOCTL `0x831020F8`。
   - 读取：输入 `0xFF`，`bit 5 (0x20)` = 养护模式，`bit 2 (0x04)` = 快充模式，`bit 17 (0x20000)` = 快充硬件能力位。
   - 写入：`0x03`（进入养护）、`0x05`（退出养护）、`0x07`（开启快充）、`0x08`（关闭快充）。
+  - 状态镜像：切换或确认成功后，若 `HKCU\Software\Lenovo\VantageService\AddinData\IdeaNotebookAddin` 键已存在，会顺带更新其 `BatteryChargeMode` 值（`Normal` / `Storage` / `Quick`），以与 Vantage 本地缓存状态保持一致（不会创建该键，也不涉及开机自启项）。
 - **性能模式（`LITSSVC`）**：
   - 读取：只读注册表 `HKLM\SYSTEM\CurrentControlSet\Services\LITSSVC\LNBITS\IC\MMC`（`AutomaticModeSetting`、`CurrentSetting`、`Capability`）。
   - 写入：由于 `LITSSVC` 默认 SDDL 向普通用户开放 `SERVICE_USER_DEFINED_CONTROL (DC)` 权限，通过 `ServiceController("LITSSVC").ExecuteCommand(...)` 免提权发送控制码：`146`（节能）、`135`（智能）、`148`（野兽）。
