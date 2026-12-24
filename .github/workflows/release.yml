@@ -33,17 +33,10 @@ jobs:
           }
           Get-Item yoga-lite.exe | Format-List Name, Length
 
-      - name: Verify probe.ps1 syntax
+      - name: Run automated tests
         shell: pwsh
         run: |
-          $tokens = $null
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile("$PWD\probe.ps1", [ref]$tokens, [ref]$errors) | Out-Null
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_.ToString() }
-            throw "probe.ps1 has $($errors.Count) syntax error(s)"
-          }
-          Write-Host "probe.ps1 syntax OK"
+          ./tests/run-tests.ps1 -ExePath "$PWD\yoga-lite.exe"
 
       - name: Generate SHA256SUMS.txt
         shell: pwsh

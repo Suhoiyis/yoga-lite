@@ -436,29 +436,36 @@ namespace YogaLite {
             return PowerDisplayName(st.Mode);
         }
 
+        internal static string FormatBatteryPercentText(BatteryChargeStatus status, PowerLineStatus line, float lifePercent) {
+            string ac;
+            switch (line) {
+                case PowerLineStatus.Online:
+                    ac = "接通电源";
+                    break;
+                case PowerLineStatus.Offline:
+                    ac = "电池供电";
+                    break;
+                default:
+                    ac = "电源状态未知";
+                    break;
+            }
+            if (status == BatteryChargeStatus.Unknown) {
+                return "电量未知 · " + ac;
+            }
+            if ((status & BatteryChargeStatus.NoSystemBattery) != 0) {
+                return "无电池";
+            }
+            if (float.IsNaN(lifePercent) || lifePercent < 0f || lifePercent > 1f) {
+                return "电量未知 · " + ac;
+            }
+            int pct = Math.Max(0, Math.Min(100, (int)Math.Round(lifePercent * 100.0)));
+            return pct + "% · " + ac;
+        }
+
         public static string BatteryPercentText() {
             try {
                 var ps = SystemInformation.PowerStatus;
-                if ((ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) != 0) {
-                    return "无电池";
-                }
-                string ac;
-                switch (ps.PowerLineStatus) {
-                    case PowerLineStatus.Online:
-                        ac = "接通电源";
-                        break;
-                    case PowerLineStatus.Offline:
-                        ac = "电池供电";
-                        break;
-                    default:
-                        ac = "电源状态未知";
-                        break;
-                }
-                if ((ps.BatteryChargeStatus & BatteryChargeStatus.Unknown) != 0 || ps.BatteryLifePercent < 0f || ps.BatteryLifePercent > 1f) {
-                    return "电量未知 · " + ac;
-                }
-                int pct = Math.Max(0, Math.Min(100, (int)Math.Round(ps.BatteryLifePercent * 100.0)));
-                return pct + "% · " + ac;
+                return FormatBatteryPercentText(ps.BatteryChargeStatus, ps.PowerLineStatus, ps.BatteryLifePercent);
             } catch {
                 return "";
             }
