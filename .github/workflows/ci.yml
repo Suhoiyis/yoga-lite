@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile yoga-lite.exe (.NET Framework 4.x csc.exe)
+        shell: pwsh
+        run: |
+          $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path $csc)) {
+            throw "csc.exe not found at $csc"
+          }
+          & $csc /nologo /warn:4 /warnaserror /codepage:65001 /target:winexe /optimize+ `
+            /reference:System.Windows.Forms.dll `
+            /reference:System.Drawing.dll `
+            /reference:System.ServiceProcess.dll `
+            /out:yoga-lite.exe yoga-lite.cs
+          if ($LASTEXITCODE -ne 0) {
+            throw "csc.exe failed with exit code $LASTEXITCODE"
+          }
+          Get-Item yoga-lite.exe | Format-List Name, Length
+
+      - name: Run automated tests
+        shell: pwsh
+        run: |
+          ./tests/run-tests.ps1 -ExePath "$PWD\yoga-lite.exe"
